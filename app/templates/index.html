@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>航测底图切片调度演示</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel2: #273449; --line: #334155;
+    --text: #e2e8f0; --muted: #94a3b8;
+    --a: #38bdf8; --b: #f472b6; --ok: #34d399; --run: #fbbf24; --wait: #64748b;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 14px;
+  }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0 0 4px; font-size: 20px; }
+  header p { margin: 0; color: var(--muted); font-size: 13px; }
+  .layout { display: grid; grid-template-columns: 340px 1fr; gap: 16px; padding: 16px 24px; }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 14px; margin-bottom: 16px;
+  }
+  .panel h2 { margin: 0 0 10px; font-size: 15px; color: var(--text); }
+  .muted { color: var(--muted); font-size: 12px; }
+  label { display: block; margin: 8px 0 4px; color: var(--muted); font-size: 12px; }
+  input[type=file], input[type=range] { width: 100%; }
+  button {
+    border: 1px solid var(--line); background: var(--panel2); color: var(--text);
+    border-radius: 6px; padding: 7px 12px; cursor: pointer; font-size: 13px;
+  }
+  button:hover { border-color: var(--a); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.danger { border-color: #7f1d1d; }
+  button.danger:hover { border-color: var(--danger); }
+  button.success { border-color: #065f46; }
+  .worker-card {
+    border: 1px solid var(--line); border-radius: 8px; padding: 10px;
+    margin-bottom: 10px; background: var(--panel2);
+  }
+  .worker-head { display: flex; justify-content: space-between; align-items: center; }
+  .badge {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600;
+  }
+  .badge.online { background: #064e3b; color: #6ee7b7; }
+  .badge.offline { background: #7f1d1d; color: #fca5a5; }
+  .stat-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; font-size: 12px; }
+  .stat { background: var(--bg); border-radius: 6px; padding: 4px 8px; color: var(--muted); }
+  .stat b { color: var(--text); }
+  .btn-row { display: flex; gap: 8px; margin-top: 8px; }
+  .progress-wrap {
+    height: 10px; background: var(--bg); border-radius: 999px; overflow: hidden;
+    margin: 8px 0;
+  }
+  .progress-bar { height: 100%; background: linear-gradient(90deg, var(--a), var(--ok)); width: 0; }
+  .job-meta { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 12px; }
+  .job-meta div { background: var(--panel2); border-radius: 6px; padding: 6px 8px; }
+  .job-meta b { display: block; font-size: 14px; margin-top: 2px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 12px; font-size: 12px; }
+  .legend span::before {
+    content: ""; display: inline-block; width: 10px; height: 10px;
+    border-radius: 2px; margin-right: 4px; vertical-align: middle;
+  }
+  .lg-pending::before { background: var(--wait); }
+  .lg-a::before { background: var(--a); }
+  .lg-b::before { background: var(--b); }
+  .lg-delivered::before { background: var(--ok); }
+  .lg-rejected::before { background: var(--danger); }
+  #grid-wrap { overflow: auto; max-height: 520px; border: 1px solid var(--line); border-radius: 8px; }
+  table.grid { border-collapse: separate; border-spacing: 3px; }
+  table.grid td {
+    width: 34px; height: 34px; border-radius: 5px; text-align: center;
+    font-size: 10px; color: #0f172a; font-weight: 700; cursor: default;
+    background: var(--wait); position: relative;
+  }
+  td.owner-worker-1 { background: var(--a); }
+  td.owner-worker-2 { background: var(--b); }
+  td.DELIVERED { background: var(--ok); cursor: pointer; }
+  td.rejected { outline: 2px solid var(--danger); }
+  td.inflight::after {
+    content: ""; position: absolute; inset: 0; border-radius: 5px;
+    border: 2px solid var(--run); animation: pulse 1s infinite;
+  }
+  @keyframes pulse { 50% { opacity: .25; } }
+  .axis { color: var(--muted); font-size: 11px; text-align: center; }
+  #log {
+    height: 260px; overflow-y: auto; background: var(--bg); border-radius: 8px;
+    padding: 8px; font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 11.5px; line-height: 1.55;
+  }
+  .log-line.WARN { color: #fca5a5; }
+  .log-line.INFO .t { color: var(--muted); }
+  .log-line .t { color: #64748b; margin-right: 6px; }
+  .flash { color: var(--danger); font-size: 12px; min-height: 16px; margin-top: 6px; }
+  .hint { font-size: 12px; color: var(--muted); line-height: 1.6; }
+  .hint code { color: var(--a); }
+</style>
+</head>
+<body>
+<header>
+  <h1>航测底图切片调度演示</h1>
+  <p>256×256 PNG 瓦片 · 边缘按实际尺寸裁切 · 两台本地模拟执行器 · 连续行分工 → 空闲偷取 → 掉线重派 / 迟到拒收</p>
+</header>
+
+<div class="layout">
+  <div>
+    <div class="panel">
+      <h2>1. 上传底图</h2>
+      <input type="file" id="file" accept="image/*">
+      <div class="btn-row">
+        <button id="upload-btn">上传并开始切片</button>
+      </div>
+      <div class="flash" id="upload-flash"></div>
+      <p class="hint" style="margin-bottom:0">
+        支持 PNG / JPG / TIFF / BMP / WebP，≤64 MiB。上传新图会开启新任务并重置两台执行器。
+      </p>
+    </div>
+
+    <div class="panel">
+      <h2>2. 执行器控制</h2>
+      <div id="workers"></div>
+      <p class="hint" style="margin-bottom:0">
+        速度滑块调整每片的模拟处理耗时（0–2 秒），即时生效。<br>
+        「模拟掉线」会回收该执行器未开工的瓦片并交给另一台；它手中正在切的瓦片切完后将被<span style="color:var(--danger)">拒收</span>。
+      </p>
+    </div>
+  </div>
+
+  <div>
+    <div class="panel">
+      <h2>3. 任务进度</h2>
+      <div id="job-info" class="muted">尚未上传图片。</div>
+      <div class="progress-wrap"><div class="progress-bar" id="progress"></div></div>
+      <div class="legend">
+        <span class="lg-pending">待派 / 重派中</span>
+        <span class="lg-a">归执行器 A</span>
+        <span class="lg-b">归执行器 B</span>
+        <span class="lg-delivered">已交付（点击下载）</span>
+        <span class="lg-rejected">红框：发生过迟到拒收</span>
+      </div>
+      <div id="grid-wrap"><div class="muted" style="padding:20px">瓦片网格将在上传后出现。</div></div>
+    </div>
+
+    <div class="panel">
+      <h2>4. 调度事件日志</h2>
+      <div id="log"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const stateColors = {PENDING: "待派", ASSIGNED: "切割中", DELIVERED: "已交付"};
+let lastEventTime = 0;
+
+function fmtTime(ts) {
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString("zh-CN", {hour12: false}) +
+         "." + String(d.getMilliseconds()).padStart(3, "0");
+}
+function post(url, body) {
+  return fetch(url, {
+    method: "POST",
+    headers: body ? {"Content-Type": "application/json"} : undefined,
+    body: body ? JSON.stringify(body) : undefined
+  }).then(async r => {
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).description || r.status);
+    return r.json();
+  });
+}
+
+document.getElementById("upload-btn").addEventListener("click", async () => {
+  const f = document.getElementById("file").files[0];
+  const flash = document.getElementById("upload-flash");
+  flash.textContent = "";
+  if (!f) { flash.textContent = "请先选择图片文件"; return; }
+  const fd = new FormData();
+  fd.append("image", f);
+  const btn = document.getElementById("upload-btn");
+  btn.disabled = true; btn.textContent = "上传中…";
+  try {
+    const r = await fetch("/api/jobs", {method: "POST", body: fd});
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).description || r.status);
+    lastEventTime = 0;
+    document.getElementById("log").innerHTML = "";
+  } catch (e) {
+    flash.textContent = "上传失败：" + e.message;
+  } finally {
+    btn.disabled = false; btn.textContent = "上传并开始切片";
+  }
+});
+
+// 执行器卡片只构建一次，之后仅就地更新文本，避免轮询重建 DOM 打断滑块拖曳
+function ensureWorkerCards(workers) {
+  const box = document.getElementById("workers");
+  if (box.dataset.ready === "1") return;
+  box.innerHTML = workers.map(w => `
+    <div class="worker-card" id="card-${w.worker_id}">
+      <div class="worker-head">
+        <strong>${w.name}（${w.worker_id}）</strong>
+        <span class="badge" id="badge-${w.worker_id}"></span>
+      </div>
+      <label>每片处理耗时：<b id="delay-label-${w.worker_id}"></b></label>
+      <input type="range" min="0" max="2000" step="50"
+             data-worker="${w.worker_id}" class="speed-slider">
+      <div class="stat-row">
+        <span class="stat">队列 <b id="stat-queue-${w.worker_id}"></b></span>
+        <span class="stat">在切 <b id="stat-inflight-${w.worker_id}"></b></span>
+        <span class="stat">已交付 <b id="stat-delivered-${w.worker_id}"></b></span>
+        <span class="stat">偷取 <b id="stat-stolen-${w.worker_id}"></b></span>
+        <span class="stat">被拒收 <b id="stat-rejected-${w.worker_id}"></b></span>
+        <span class="stat">心跳 <b id="stat-hb-${w.worker_id}"></b></span>
+      </div>
+      <div class="btn-row">
+        <button data-action="toggle" data-worker="${w.worker_id}"></button>
+      </div>
+    </div>`).join("");
+
+  box.querySelectorAll(".speed-slider").forEach(el => {
+    el.addEventListener("change", () => {
+      post(`/api/workers/${el.dataset.worker}/speed`,
+           {delay_seconds: Number(el.value) / 1000});
+    });
+    el.addEventListener("input", () => {
+      document.getElementById("delay-label-" + el.dataset.worker)
+        .textContent = el.value + " ms";
+    });
+  });
+  box.querySelectorAll("button[data-action='toggle']").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const w = window.__workerState?.[btn.dataset.worker];
+      const action = w && w.state === "ONLINE" ? "offline" : "online";
+      post(`/api/workers/${btn.dataset.worker}/${action}`);
+    });
+  });
+  box.dataset.ready = "1";
+}
+
+function renderWorkers(workers) {
+  if (!workers.length) return;
+  ensureWorkerCards(workers);
+  window.__workerState = Object.fromEntries(workers.map(w => [w.worker_id, w]));
+  for (const w of workers) {
+    const online = w.state === "ONLINE";
+    const badge = document.getElementById(`badge-${w.worker_id}`);
+    badge.className = "badge " + (online ? "online" : "offline");
+    badge.textContent = online ? "在线" : "掉线";
+
+    const slider = document.querySelector(
+      `.speed-slider[data-worker="${w.worker_id}"]`);
+    slider.disabled = !online;
+    const serverMs = String(Math.round(w.delay_seconds * 1000));
+    // 用户正在拖曳时不回写滑块，仅在静止时与服务端对齐
+    if (document.activeElement !== slider && slider.value !== serverMs) {
+      slider.value = serverMs;
+    }
+    document.getElementById(`delay-label-${w.worker_id}`)
+      .textContent = Math.round(w.delay_seconds * 1000) + " ms";
+
+    document.getElementById(`stat-queue-${w.worker_id}`).textContent =
+      w.queue_length;
+    document.getElementById(`stat-inflight-${w.worker_id}`).textContent =
+      w.in_flight || "—";
+    document.getElementById(`stat-delivered-${w.worker_id}`).textContent =
+      w.delivered;
+    document.getElementById(`stat-stolen-${w.worker_id}`).textContent =
+      w.stolen;
+    document.getElementById(`stat-rejected-${w.worker_id}`).textContent =
+      w.rejected;
+    document.getElementById(`stat-hb-${w.worker_id}`).textContent =
+      w.last_heartbeat_age.toFixed(1) + "s";
+
+    const toggle = document.querySelector(
+      `button[data-worker="${w.worker_id}"]`);
+    toggle.textContent = online ? "模拟掉线" : "恢复在线";
+    toggle.className = online ? "danger" : "success";
+  }
+}
+
+function renderJob(job) {
+  const el = document.getElementById("job-info");
+  if (!job || !job.job_id) { el.className = "muted"; el.textContent = "尚未上传图片。"; return; }
+  el.className = "job-meta";
+  const safeName = (job.source_filename || "").replace(/[&<>"']/g,
+    ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+  el.innerHTML = `
+    <div>任务 ID<b>${job.job_id}</b></div>
+    <div>源文件<b title="${safeName}">${safeName}</b></div>
+    <div>原图尺寸<b>${job.image_width} × ${job.image_height} px</b></div>
+    <div>瓦片总数<b>${job.total}</b></div>
+    <div>已交付 / 切割中 / 待派
+      <b>${job.counts.DELIVERED} / ${job.counts.ASSIGNED} / ${job.counts.PENDING}</b></div>
+    <div>状态<b>${job.active ? "进行中" : "已完成"}（${job.duration ?? "-"} s）</b></div>`;
+  document.getElementById("progress").style.width = (job.progress * 100).toFixed(1) + "%";
+}
+
+function renderGrid(tiles) {
+  const wrap = document.getElementById("grid-wrap");
+  if (!tiles.length) {
+    wrap.innerHTML = '<div class="muted" style="padding:20px">瓦片网格将在上传后出现。</div>';
+    return;
+  }
+  const rows = Math.max(...tiles.map(t => t.row)) + 1;
+  const cols = Math.max(...tiles.map(t => t.col)) + 1;
+  let html = '<table class="grid"><tr><td class="axis">行\\列</td>';
+  for (let c = 0; c < cols; c++) html += `<td class="axis">${c}</td>`;
+  html += "</tr>";
+  const byId = Object.fromEntries(tiles.map(t => [t.tile_id, t]));
+  const inflight = new Set();
+  // in_flight 信息在 workers 里，渲染网格前由全局变量补充
+  for (let r = 0; r < rows; r++) {
+    html += `<tr><td class="axis">${r}</td>`;
+    for (let c = 0; c < cols; c++) {
+      const id = `r${String(r).padStart(4, "0")}_c${String(c).padStart(4, "0")}`;
+      const t = byId[id];
+      if (!t) { html += "<td></td>"; continue; }
+      const cls = [
+        "tile-cell",
+        t.state === "DELIVERED" ? "DELIVERED" : (t.owner ? "owner-" + t.owner : "PENDING"),
+        t.rejected_count ? "rejected" : "",
+        window.__inflight && window.__inflight.has(id) ? "inflight" : ""
+      ].join(" ");
+      const tip = `${id}（${t.width}×${t.height}）状态:${stateColors[t.state]} ` +
+        `归属:${t.owner_name || "—"} 派发次数:${t.attempts} 拒收:${t.rejected_count}`;
+      const click = t.download ? `onclick="window.open('${t.download}')"` : "";
+      html += `<td class="${cls}" title="${tip}" ${click}>${t.state === "DELIVERED" ? "✓" : c}</td>`;
+    }
+    html += "</tr>";
+  }
+  html += "</table>";
+  wrap.innerHTML = html;
+}
+
+function renderLog(events) {
+  const box = document.getElementById("log");
+  const newer = events.filter(e => e.time > lastEventTime);
+  if (!newer.length) return;
+  lastEventTime = events[0].time;
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+  for (const e of newer) {
+    const div = document.createElement("div");
+    div.className = "log-line " + e.level;
+    div.innerHTML = `<span class="t">${fmtTime(e.time)}</span>${e.message.replace(/</g, "&lt;")}`;
+    box.prepend(div);
+  }
+  while (box.childNodes.length > 200) box.removeChild(box.lastChild);
+  if (atBottom) box.scrollTop = 0;
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/state");
+    if (!r.ok) return;
+    const s = await r.json();
+    renderWorkers(s.workers);
+    renderJob(s.job);
+    window.__inflight = new Set(s.workers.map(w => w.in_flight).filter(Boolean));
+    renderGrid(s.tiles);
+    renderLog(s.events);
+  } catch (e) { /* 轮询容错：下一周期重试 */ }
+}
+setInterval(poll, 500);
+poll();
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+services:
+  tile-slicer:
+    build: .
+    image: aerial-tile-slicer:latest
+    container_name: aerial-tile-slicer
+    ports:
+      - "8000:8000"
+    environment:
+      # 每片模拟切割耗时（秒），网页上可随时再调
+      WORKER_DELAY: "0.3"
+      # 心跳超时判死时间（秒）
+      HEARTBEAT_TIMEOUT: "3"
+      TILE_DATA_DIR: "/data"
+    volumes:
+      - tile-data:/data
+    restart: unless-stopped
+
+volumes:
+  tile-data:
