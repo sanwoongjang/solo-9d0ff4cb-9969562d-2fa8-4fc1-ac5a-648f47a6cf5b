@@ -15,9 +15,16 @@ from flask import (
     send_file,
     url_for,
 )
+from werkzeug.exceptions import HTTPException
 from PIL import Image
 
-from .coordinator import Coordinator, OFFLINE, ONLINE
+from .coordinator import (
+    BUNDLE_FAILED,
+    BUNDLE_READY,
+    Coordinator,
+    OFFLINE,
+    ONLINE,
+)
 from .tiler import TILE_SIZE
 from .worker import SimulatedWorker
 
@@ -29,9 +36,18 @@ def create_app(
     data_dir: str | None = None,
     heartbeat_timeout: float | None = None,
     worker_delay: float | None = None,
+    packager=None,
 ) -> Flask:
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
+
+    @app.errorhandler(HTTPException)
+    def _json_error(err: HTTPException):
+        """统一 JSON 错误体，前端 fetch 可直接读取 description。"""
+        return (
+            jsonify({"error": err.name, "description": err.description}),
+            err.code or 500,
+        )
 
     data_dir = data_dir or os.environ.get(
         "TILE_DATA_DIR", os.path.join(os.getcwd(), "data")
@@ -48,7 +64,7 @@ def create_app(
         else float(os.environ.get("WORKER_DELAY", "0.3"))
     )
 
-    coord = Coordinator(heartbeat_timeout=heartbeat_timeout)
+    coord = Coordinator(heartbeat_timeout=heartbeat_timeout, packager=packager)
     coord.add_worker("worker-1", "执行器 A", worker_delay)
     coord.add_worker("worker-2", "执行器 B", worker_delay)
     app.coord = coord  # type: ignore[attr-defined]
@@ -98,6 +114,7 @@ def create_app(
             job_dir=job_dir,
             width=width,
             height=height,
+            job_id=job_id,
         )
         return jsonify(
             {
@@ -161,6 +178,70 @@ def create_app(
             mimetype="image/png",
             as_attachment=True,
             download_name=tile.spec.filename,
+        )
+
+    # ---------------------------------------------------------- 选区
+    @app.post("/api/selections")
+    def create_selection():
+        payload = request.get_json(silent=True) or {}
+        try:
+            sel = coord.create_selection(
+                row_start=payload.get("row_start"),
+                row_end=payload.get("row_end"),
+                col_start=payload.get("col_start"),
+                col_end=payload.get("col_end"),
+            )
+        except ValueError as exc:
+            abort(400, description=str(exc))
+        snap = coord.snapshot()
+        sel_snap = next(
+            s for s in snap["selections"] if s["selection_id"] == sel.selection_id
+        )
+        return jsonify(sel_snap), 201
+
+    # ---------------------------------------------------------- 打包
+    @app.post("/api/selections/<selection_id>/bundle")
+    def request_bundle(selection_id: str):
+        try:
+            bundle = coord.request_bundle(selection_id)
+        except KeyError:
+            abort(404, description="未知选区")
+        except ValueError as exc:
+            # 未交齐 / 已失效等业务冲突统一 409，参数语义错误在创建选区时拦
+            abort(409, description=str(exc))
+        snap = coord.snapshot()
+        bundle_snap = next(
+            b for b in snap["bundles"] if b["bundle_id"] == bundle.bundle_id
+        )
+        return jsonify(bundle_snap), 202
+
+    @app.get("/api/bundles/<bundle_id>/download")
+    def download_bundle(bundle_id: str):
+        bundle = coord.get_bundle(bundle_id)
+        if bundle is None:
+            abort(404, description="未知打包任务")
+        if bundle.state != BUNDLE_READY:
+            # 打包中 / 失败：绝不放行残包，前端据 description 展示原因
+            abort(
+                409,
+                description=(
+                    "打包失败，无法下载：" + (bundle.error or "未知错误")
+                    if bundle.state == BUNDLE_FAILED
+                    else "打包进行中，请稍候"
+                ),
+            )
+        # 成品路径完全由服务端 id 推导，限制在数据目录内，禁止穿越
+        safe_root = os.path.realpath(data_dir)
+        real_target = os.path.realpath(bundle.output_path)
+        if os.path.commonpath([safe_root, real_target]) != safe_root:
+            abort(400)
+        if not os.path.exists(real_target):
+            abort(409, description="打包成品缺失，无法下载")
+        return send_file(
+            real_target,
+            mimetype="application/zip",
+            as_attachment=True,
+            download_name=bundle.download_name,
         )
 
     # ---------------------------------------------------------- 健康检查

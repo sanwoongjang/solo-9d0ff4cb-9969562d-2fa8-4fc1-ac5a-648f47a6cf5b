@@ -98,12 +98,48 @@
   .flash { color: var(--danger); font-size: 12px; min-height: 16px; margin-top: 6px; }
   .hint { font-size: 12px; color: var(--muted); line-height: 1.6; }
   .hint code { color: var(--a); }
+  /* ---------------- 选区与打包 ---------------- */
+  .sel-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; }
+  .sel-form label { margin: 0; }
+  .sel-form input[type=number] {
+    width: 100%; background: var(--bg); border: 1px solid var(--line);
+    color: var(--text); border-radius: 6px; padding: 6px 8px; font-size: 13px;
+  }
+  .sel-cards { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .sel-card {
+    border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px;
+    background: var(--panel2);
+  }
+  .sel-card.stale { opacity: .65; border-style: dashed; }
+  .sel-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .sel-id { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: var(--a); }
+  .sel-range { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .sel-progress { font-size: 12px; margin: 6px 0; }
+  .sel-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .sel-msg { font-size: 12px; min-height: 16px; }
+  .sel-msg.err { color: var(--danger); }
+  .sel-msg.ok { color: var(--ok); }
+  .badge.sel-COLLECTING { background: #78350f; color: #fcd34d; }
+  .badge.sel-READY { background: #064e3b; color: #6ee7b7; }
+  .badge.sel-STALE { background: #7f1d1d; color: #fca5a5; }
+  .badge.bundle-PACKING { background: #1e3a8a; color: #93c5fd; }
+  .badge.bundle-READY { background: #064e3b; color: #6ee7b7; }
+  .badge.bundle-FAILED { background: #7f1d1d; color: #fca5a5; }
+  .bundle-line {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    font-size: 12px; padding: 5px 0; border-top: 1px dashed var(--line);
+  }
+  .bundle-line:first-child { border-top: none; }
+  .bundle-line .bid { font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--muted); }
+  .bundle-err { color: var(--danger); font-size: 11.5px; margin-top: 2px; word-break: break-all; }
+  td.in-selection { outline: 2px solid #a78bfa; outline-offset: -2px; }
+  .mini-btn { padding: 4px 10px; font-size: 12px; }
 </style>
 </head>
 <body>
 <header>
   <h1>航测底图切片调度演示</h1>
-  <p>256×256 PNG 瓦片 · 边缘按实际尺寸裁切 · 两台本地模拟执行器 · 连续行分工 → 空闲偷取 → 掉线重派 / 迟到拒收</p>
+  <p>256×256 PNG 瓦片 · 边缘按实际尺寸裁切 · 两台本地模拟执行器 · 连续行分工 → 空闲偷取 → 掉线重派 / 迟到拒收 · 选区 ZIP 打包下载</p>
 </header>
 
 <div class="layout">
@@ -146,7 +182,29 @@
     </div>
 
     <div class="panel">
-      <h2>4. 调度事件日志</h2>
+      <h2>4. 选区打包（一次最多 64 片）</h2>
+      <p class="hint" style="margin-top:0">
+        按起止行列（均含）框选要带走的区域；未交齐时显示还差几片，交齐后即可受理打包并下载 ZIP。
+        打包在后台读片压缩，期间切片照常交付、也可以换图；<b>换图后旧选区立即失效</b>，
+        但换图前已受理的打包成品仍可下载（包内为旧图原选区）。
+      </p>
+      <div class="sel-form">
+        <label>起始行（含）<input type="number" id="sel-r0" min="0" value="0"></label>
+        <label>结束行（含）<input type="number" id="sel-r1" min="0" value="0"></label>
+        <label>起始列（含）<input type="number" id="sel-c0" min="0" value="0"></label>
+        <label>结束列（含）<input type="number" id="sel-c1" min="0" value="0"></label>
+      </div>
+      <div class="btn-row">
+        <button id="sel-create-btn">登记选区</button>
+      </div>
+      <div class="sel-msg" id="sel-flash"></div>
+      <div class="sel-cards" id="sel-cards">
+        <div class="muted">尚未登记选区。</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>5. 调度事件日志</h2>
       <div id="log"></div>
     </div>
   </div>
@@ -154,7 +212,12 @@
 
 <script>
 const stateColors = {PENDING: "待派", ASSIGNED: "切割中", DELIVERED: "已交付"};
+const selStateText = {COLLECTING: "待交齐", READY: "可打包", STALE: "已失效"};
+const bundleStateText = {PACKING: "打包中", READY: "可下载", FAILED: "失败"};
 let lastEventTime = 0;
+let latestState = null;
+const requestedBundles = new Set();   // 本次页面会话已点过的打包，避免重复点击
+const selFlashTimers = {};
 
 function fmtTime(ts) {
   const d = new Date(ts * 1000);
@@ -321,7 +384,8 @@ function renderGrid(tiles) {
         "tile-cell",
         t.state === "DELIVERED" ? "DELIVERED" : (t.owner ? "owner-" + t.owner : "PENDING"),
         t.rejected_count ? "rejected" : "",
-        window.__inflight && window.__inflight.has(id) ? "inflight" : ""
+        window.__inflight && window.__inflight.has(id) ? "inflight" : "",
+        window.__selectedTiles && window.__selectedTiles.has(id) ? "in-selection" : ""
       ].join(" ");
       const tip = `${id}（${t.width}×${t.height}）状态:${stateColors[t.state]} ` +
         `归属:${t.owner_name || "—"} 派发次数:${t.attempts} 拒收:${t.rejected_count}`;
@@ -332,6 +396,17 @@ function renderGrid(tiles) {
   }
   html += "</table>";
   wrap.innerHTML = html;
+}
+
+function flashSel(msg, level) {
+  const el = document.getElementById("sel-flash");
+  el.textContent = msg || "";
+  el.className = "sel-msg" + (level ? " " + level : "");
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g,
+    ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
 }
 
 function renderLog(events) {
@@ -355,15 +430,143 @@ async function poll() {
     const r = await fetch("/api/state");
     if (!r.ok) return;
     const s = await r.json();
+    latestState = s;
     renderWorkers(s.workers);
     renderJob(s.job);
     window.__inflight = new Set(s.workers.map(w => w.in_flight).filter(Boolean));
+    window.__selectedTiles = new Set(
+      (s.selections || [])
+        .filter(sel => sel.state !== "STALE")
+        .flatMap(sel => sel.tile_ids)
+    );
     renderGrid(s.tiles);
+    renderSelections(s);
     renderLog(s.events);
   } catch (e) { /* 轮询容错：下一周期重试 */ }
 }
 setInterval(poll, 500);
 poll();
+
+// ------------------------------------------------------------ 选区与打包
+async function createSelection() {
+  const r0 = Number(document.getElementById("sel-r0").value);
+  const r1 = Number(document.getElementById("sel-r1").value);
+  const c0 = Number(document.getElementById("sel-c0").value);
+  const c1 = Number(document.getElementById("sel-c1").value);
+  if ([r0, r1, c0, c1].some(v => !Number.isInteger(v) || v < 0)) {
+    flashSel("请填写非负整数的起止行列", "err");
+    return;
+  }
+  if (r0 > r1 || c0 > c1) {
+    flashSel("起点行列不能大于终点", "err");
+    return;
+  }
+  const span = (r1 - r0 + 1) * (c1 - c0 + 1);
+  if (span > 64) {
+    flashSel(`选区含 ${span} 片，一次最多 64 片，请缩小范围`, "err");
+    return;
+  }
+  const btn = document.getElementById("sel-create-btn");
+  btn.disabled = true;
+  try {
+    const r = await post("/api/selections",
+      {row_start: r0, row_end: r1, col_start: c0, col_end: c1});
+    flashSel(
+      r.state === "READY"
+        ? `选区 ${r.selection_id} 已交齐，可直接打包下载`
+        : `选区已登记：共 ${r.total} 片，还差 ${r.remaining} 片`,
+      "ok"
+    );
+    poll();
+  } catch (e) {
+    flashSel("登记失败：" + e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById("sel-create-btn")
+  .addEventListener("click", createSelection);
+
+async function requestBundle(selectionId, btn) {
+  btn.disabled = true;
+  try {
+    await post(`/api/selections/${selectionId}/bundle`);
+    requestedBundles.add(selectionId);
+    flashSel("打包已受理，后台读片压缩中……", "ok");
+    poll();
+  } catch (e) {
+    flashSel("打包失败：" + e.message, "err");
+    btn.disabled = false;
+  }
+}
+
+function renderSelections(state) {
+  const box = document.getElementById("sel-cards");
+  const selections = state.selections || [];
+  if (!selections.length) {
+    box.innerHTML = '<div class="muted">尚未登记选区。</div>';
+    return;
+  }
+  const bundlesBySel = {};
+  for (const b of state.bundles || []) {
+    (bundlesBySel[b.selection_id] = bundlesBySel[b.selection_id] || []).push(b);
+  }
+
+  box.innerHTML = selections.map(sel => {
+    const pct = sel.total ? Math.round(sel.delivered_count / sel.total * 100) : 0;
+    let actionHtml = "";
+    if (sel.state === "COLLECTING") {
+      actionHtml = `<span class="sel-msg">还差 <b style="color:var(--run)">${sel.remaining}</b> 片交齐（${sel.delivered_count}/${sel.total}）</span>`;
+    } else if (sel.state === "STALE") {
+      actionHtml = `<span class="sel-msg err">选区已随换图失效，请在当前图片上重新选区</span>`;
+    } else {
+      const hasBundle = (bundlesBySel[sel.selection_id] || []).length > 0;
+      actionHtml = `<span class="sel-msg ok">已交齐 ${sel.total} 片</span>
+        <button class="mini-btn success" data-bundle="${sel.selection_id}"
+          ${hasBundle || requestedBundles.has(sel.selection_id) ? "disabled" : ""}>
+          ${hasBundle || requestedBundles.has(sel.selection_id) ? "已受理" : "打包 ZIP"}
+        </button>`;
+    }
+    const bundleHtml = (bundlesBySel[sel.selection_id] || []).map(b => {
+      let right;
+      if (b.state === "READY" && b.download) {
+        right = `<a href="${b.download}" download="${escapeHtml(b.download_name)}">
+          <button class="mini-btn success">下载 ZIP</button></a>`;
+      } else if (b.state === "FAILED") {
+        right = `<span class="badge bundle-FAILED">${bundleStateText[b.state]}</span>`;
+      } else {
+        right = `<span class="badge bundle-PACKING">${bundleStateText[b.state]}…</span>`;
+      }
+      const err = b.state === "FAILED"
+        ? `<div class="bundle-err">${escapeHtml(b.error || "读片或压缩失败")}（残包已清理，不可下载）</div>` : "";
+      return `<div class="bundle-line">
+          <span class="bid">打包 ${b.bundle_id}</span>
+          <span>${right}</span>
+        </div>${err}`;
+    }).join("");
+    return `<div class="sel-card ${sel.state === "STALE" ? "stale" : ""}">
+      <div class="sel-head">
+        <span class="sel-id">选区 ${sel.selection_id}</span>
+        <span class="badge sel-${sel.state}">${selStateText[sel.state] || sel.state}</span>
+      </div>
+      <div class="sel-range">行 ${sel.row_start}–${sel.row_end} × 列 ${sel.col_start}–${sel.col_end}
+        （共 ${sel.total} 片）</div>
+      <div class="sel-progress">
+        交付进度 ${sel.delivered_count}/${sel.total}
+        <div class="progress-wrap" style="height:6px;margin:4px 0 0">
+          <div class="progress-bar" style="width:${pct}%"></div>
+        </div>
+      </div>
+      <div class="sel-actions">${actionHtml}</div>
+      ${bundleHtml}
+    </div>`;
+  }).join("");
+
+  box.querySelectorAll("button[data-bundle]").forEach(btn => {
+    btn.addEventListener("click", () => requestBundle(btn.dataset.bundle, btn));
+  });
+}
 </script>
 </body>
 </html>

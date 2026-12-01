@@ -8,19 +8,29 @@ from __future__ import annotations
 import io
 import os
 import tempfile
+import threading
 import time
 import unittest
+import zipfile
 
 from PIL import Image
 
 from app.coordinator import (
     ASSIGNED,
+    BUNDLE_FAILED,
+    BUNDLE_PACKING,
+    BUNDLE_READY,
     DELIVERED,
+    MAX_SELECTION_TILES,
     OFFLINE,
     ONLINE,
     PENDING,
+    SEL_COLLECTING,
+    SEL_READY,
+    SEL_STALE,
     Coordinator,
 )
+from app.packager import PackageError, build_zip
 from app.tiler import TILE_SIZE, build_grid, cut_tile
 from app.worker import SimulatedWorker
 from app.web import create_app
@@ -295,6 +305,248 @@ class EndToEndTests(unittest.TestCase):
         )
 
 
+# ------------------------------------------------------------ 选区与打包
+class SelectionBundleTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.mkdtemp(prefix="tile-sel-")
+        self.coord, self.threads = start_system(self.tempdir, delay=0.01)
+
+    def tearDown(self):
+        self.coord.stop()
+
+    def _load(self, width=256 * 4, height=256 * 4):  # 4 列 x 4 行 = 16 张
+        return load_test_job(self.coord, self.tempdir, width, height)
+
+    def _wait_delivered(self):
+        wait_until(
+            lambda: all(t.state == DELIVERED for t in self.coord.tiles.values()),
+            timeout=15, label="全部交付",
+        )
+
+    def test_selection_validation_and_64_limit(self):
+        self._load(width=256 * 9, height=256 * 9)  # 9x9=81 张
+        with self.assertRaises(ValueError):
+            self.coord.create_selection(0, 8, 0, 8)  # 81 片 > 64
+        with self.assertRaises(ValueError):
+            self.coord.create_selection(2, 1, 0, 0)  # 起点 > 终点
+        with self.assertRaises(ValueError):
+            self.coord.create_selection(0, 0, -1, 0)  # 负数
+        with self.assertRaises(ValueError):
+            self.coord.create_selection(0, 9, 0, 0)  # 越界
+        # 单格合法
+        one = self.coord.create_selection(0, 0, 0, 0)
+        self.assertEqual(one.total, 1)
+        # 恰好 64 片（8x8）合法
+        sel = self.coord.create_selection(0, 7, 0, 7)
+        self.assertEqual(sel.total, MAX_SELECTION_TILES)
+
+    def test_selection_tracks_delivery_then_bundle_zip(self):
+        self._load()
+        # 在切割进行中登记 2x2 选区，初始为 COLLECTING
+        sel = self.coord.create_selection(0, 1, 0, 1)
+        self.assertEqual(sel.total, 4)
+        self.assertIn(sel.state, (SEL_COLLECTING, SEL_READY))
+
+        wait_until(
+            lambda: self.coord.selections[sel.selection_id].state == SEL_READY,
+            timeout=15, label="选区交齐",
+        )
+        ready = self.coord.selections[sel.selection_id]
+        self.assertEqual(ready.delivered_count, 4)
+        self.assertEqual(ready.remaining if hasattr(ready, "remaining") else
+                         ready.total - ready.delivered_count, 0)
+
+        bundle = self.coord.request_bundle(sel.selection_id)
+        wait_until(
+            lambda: self.coord.get_bundle(bundle.bundle_id).state == BUNDLE_READY,
+            timeout=10, label="打包完成",
+        )
+        b = self.coord.get_bundle(bundle.bundle_id)
+        self.assertTrue(os.path.isfile(b.output_path))
+        self.assertFalse(os.path.exists(b.output_path + ".part"))
+
+        # ZIP 内容：按行列命名的 4 张 PNG，逐张可解码且尺寸与网格一致
+        with zipfile.ZipFile(b.output_path) as zf:
+            self.assertIsNone(zf.testzip())
+            names = zf.namelist()
+            self.assertEqual(
+                names,
+                ["r0000_c0000.png", "r0000_c0001.png",
+                 "r0001_c0000.png", "r0001_c0001.png"],
+            )
+            for name in names:
+                with zf.open(name) as fh:
+                    with Image.open(io.BytesIO(fh.read())) as im:
+                        self.assertEqual(im.format, "PNG")
+                        self.assertEqual(im.size, (256, 256))
+
+    def test_bundle_rejected_before_selection_complete(self):
+        self._load(width=256 * 6, height=256 * 6)  # 36 张，慢一点交齐
+        self.coord.set_speed("worker-1", 1.5)
+        self.coord.set_speed("worker-2", 1.5)
+        sel = self.coord.create_selection(0, 5, 0, 5)  # 全部 36 张
+        self.assertEqual(sel.state, SEL_COLLECTING)
+        with self.assertRaises(ValueError):
+            self.coord.request_bundle(sel.selection_id)
+
+    def test_stale_selection_after_image_switch(self):
+        self._load()
+        self._wait_delivered()
+        sel = self.coord.create_selection(0, 1, 0, 1)
+        self.assertEqual(sel.state, SEL_READY)
+        # 先受理一次打包（换图前已受理，必须仍能交付旧图选区）
+        bundle = self.coord.request_bundle(sel.selection_id)
+        wait_until(
+            lambda: self.coord.get_bundle(bundle.bundle_id).state == BUNDLE_READY,
+            timeout=10, label="旧图打包完成",
+        )
+        old_zip = self.coord.get_bundle(bundle.bundle_id).output_path
+
+        # 换图：旧选区失效
+        load_test_job(self.coord, self.tempdir, 256 * 2, 256 * 2)
+        self.assertEqual(
+            self.coord.selections[sel.selection_id].state, SEL_STALE
+        )
+        with self.assertRaises(ValueError):
+            self.coord.request_bundle(sel.selection_id)
+
+        # 已受理的旧打包成品仍在、仍可下载，包内是旧图原选区 4 片
+        self.assertTrue(os.path.isfile(old_zip))
+        with zipfile.ZipFile(old_zip) as zf:
+            self.assertEqual(len(zf.namelist()), 4)
+
+        # 新图上重新选区正常工作，且与旧选区互不影响
+        self._wait_delivered()
+        sel2 = self.coord.create_selection(0, 0, 0, 0)
+        self.assertEqual(sel2.state, SEL_READY)
+        b2 = self.coord.request_bundle(sel2.selection_id)
+        wait_until(
+            lambda: self.coord.get_bundle(b2.bundle_id).state == BUNDLE_READY,
+            timeout=10, label="新图打包完成",
+        )
+
+    def test_packaging_failure_no_partial_download(self):
+        self._load()
+        self._wait_delivered()
+        sel = self.coord.create_selection(0, 1, 0, 1)
+
+        def failing_packager(entries, output_path):
+            # 模拟压缩失败：绝不写出最终文件
+            raise PackageError("模拟压缩失败")
+
+        self.coord._packager = failing_packager
+        bundle = self.coord.request_bundle(sel.selection_id)
+        wait_until(
+            lambda: self.coord.get_bundle(bundle.bundle_id).state
+            == BUNDLE_FAILED,
+            timeout=10, label="打包失败落定",
+        )
+        b = self.coord.get_bundle(bundle.bundle_id)
+        self.assertIn("模拟压缩失败", b.error)
+        self.assertFalse(os.path.exists(b.output_path))
+        self.assertFalse(os.path.exists(b.output_path + ".part"))
+
+        # 恢复正常打包器后，同一选区可重新受理并成功交付
+        from app.packager import build_zip
+        self.coord._packager = build_zip
+        bundle2 = self.coord.request_bundle(sel.selection_id)
+        wait_until(
+            lambda: self.coord.get_bundle(bundle2.bundle_id).state
+            == BUNDLE_READY,
+            timeout=10, label="重试打包完成",
+        )
+        self.assertTrue(
+            os.path.isfile(self.coord.get_bundle(bundle2.bundle_id).output_path)
+        )
+
+    def test_missing_tile_detected_as_read_failure(self):
+        self._load()
+        self._wait_delivered()
+        sel = self.coord.create_selection(0, 0, 0, 0)
+        tile_path = sel.entries[0].output_path
+        os.remove(tile_path)  # 模拟瓦片成品丢失 -> 读片失败
+        bundle = self.coord.request_bundle(sel.selection_id)
+        wait_until(
+            lambda: self.coord.get_bundle(bundle.bundle_id).state
+            == BUNDLE_FAILED,
+            timeout=10, label="读片失败落定",
+        )
+        b = self.coord.get_bundle(bundle.bundle_id)
+        self.assertIn("读片失败", b.error)
+        self.assertFalse(os.path.exists(b.output_path))
+
+    def test_packaging_runs_while_tiling_continues(self):
+        # 大图 8x8=64 张，慢切；先交齐一个小选区并受理打包，
+        # 打包阻塞期间其余瓦片必须继续交付
+        self._load(width=256 * 8, height=256 * 8)
+        sel = self.coord.create_selection(0, 0, 0, 0)  # 1 片
+        wait_until(
+            lambda: self.coord.selections[sel.selection_id].state == SEL_READY,
+            timeout=15, label="单片选区交齐",
+        )
+        gate = threading.Event()
+
+        def blocking_packager(entries, output_path):
+            gate.wait(timeout=10)  # 打包“耗时”期间持有任何协调器锁都会卡死切片
+            return build_zip(entries, output_path)
+
+        self.coord._packager = blocking_packager
+        self.coord.request_bundle(sel.selection_id)
+        # 给打包线程一点时间进入阻塞
+        time.sleep(0.5)
+        delivered_before = sum(
+            1 for t in self.coord.tiles.values() if t.state == DELIVERED
+        )
+        time.sleep(1.0)
+        delivered_during = sum(
+            1 for t in self.coord.tiles.values() if t.state == DELIVERED
+        )
+        self.assertGreater(
+            delivered_during, delivered_before,
+            "打包期间切片必须照常交付",
+        )
+        gate.set()
+        wait_until(
+            lambda: all(t.state == DELIVERED for t in self.coord.tiles.values()),
+            timeout=20, label="打包结束后整图切完",
+        )
+
+
+class PackagerUnitTests(unittest.TestCase):
+    def test_build_zip_rejects_bad_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "src.png")
+            make_image(src, 300, 200)
+            specs = build_grid(300, 200)
+            out = os.path.join(d, "out", specs[0].filename)
+            cut_tile(src, specs[0], out)
+            zip_path = os.path.join(d, "a.zip")
+            entries = [{
+                "filename": specs[0].filename, "path": out,
+                "width": specs[0].width, "height": specs[0].height,
+            }]
+            build_zip(entries, zip_path)
+            self.assertTrue(os.path.isfile(zip_path))
+
+            # 损坏文件 -> PackageError，且无残包
+            with open(out, "wb") as fh:
+                fh.write(b"not a png")
+            with self.assertRaises(PackageError):
+                build_zip(entries, os.path.join(d, "b.zip"))
+            self.assertFalse(os.path.exists(os.path.join(d, "b.zip")))
+            self.assertFalse(os.path.exists(os.path.join(d, "b.zip.part")))
+
+            # 尺寸不符 -> PackageError
+            entries_bad = [dict(entries[0], width=999)]
+            with self.assertRaises(PackageError):
+                build_zip(entries_bad, os.path.join(d, "c.zip"))
+
+    def test_build_zip_empty_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(PackageError):
+                build_zip([], os.path.join(d, "empty.zip"))
+
+
 # ------------------------------------------------------------ HTTP API
 class ApiTests(unittest.TestCase):
     def setUp(self):
@@ -381,6 +633,122 @@ class ApiTests(unittest.TestCase):
         r = self.client.get("/")
         self.assertEqual(r.status_code, 200)
         self.assertIn("航测底图切片", r.get_data(as_text=True))
+
+    # ------------------------------------------------ 选区 / 打包 API
+    def test_selection_bundle_api_flow(self):
+        self._upload()  # 542x296 -> 3 列 x 2 行 = 6 张
+        wait_until(
+            lambda: self.client.get("/api/state")
+            .get_json()["job"]["counts"][DELIVERED] == 6,
+            timeout=10, label="API 视角全部交付",
+        )
+        # 登记选区 2x2
+        r = self.client.post("/api/selections", json={
+            "row_start": 0, "row_end": 1, "col_start": 0, "col_end": 1})
+        self.assertEqual(r.status_code, 201)
+        sel = r.get_json()
+        self.assertEqual(sel["total"], 4)
+        self.assertEqual(sel["state"], SEL_READY)
+        sid = sel["selection_id"]
+
+        # 超 64 片 -> 400
+        r = self.client.post("/api/selections", json={
+            "row_start": 0, "row_end": 99, "col_start": 0, "col_end": 99})
+        self.assertEqual(r.status_code, 400)
+
+        # 受理打包 -> 202
+        r = self.client.post(f"/api/selections/{sid}/bundle")
+        self.assertEqual(r.status_code, 202)
+        bid = r.get_json()["bundle_id"]
+
+        # 未知选区 -> 404
+        r = self.client.post("/api/selections/nope/bundle")
+        self.assertEqual(r.status_code, 404)
+
+        # 轮询直到 READY，下载 ZIP
+        def bundle_state():
+            state = self.client.get("/api/state").get_json()
+            return next(b for b in state["bundles"] if b["bundle_id"] == bid)
+
+        wait_until(lambda: bundle_state()["state"] == BUNDLE_READY,
+                   timeout=10, label="API 视角打包就绪")
+        dl = self.client.get(f"/api/bundles/{bid}/download")
+        self.assertEqual(dl.status_code, 200)
+        self.assertEqual(dl.mimetype, "application/zip")
+        with zipfile.ZipFile(io.BytesIO(dl.data)) as zf:
+            self.assertIsNone(zf.testzip())
+            self.assertEqual(len(zf.namelist()), 4)
+
+        # 未知打包任务 -> 404
+        self.assertEqual(
+            self.client.get("/api/bundles/nope/download").status_code, 404
+        )
+
+    def test_stale_selection_api_rejects_bundle(self):
+        self._upload()
+        wait_until(
+            lambda: self.client.get("/api/state")
+            .get_json()["job"]["counts"][DELIVERED] == 6,
+            timeout=10, label="首图交付",
+        )
+        r = self.client.post("/api/selections", json={
+            "row_start": 0, "row_end": 0, "col_start": 0, "col_end": 0})
+        self.assertEqual(r.status_code, 201)
+        sid = r.get_json()["selection_id"]
+
+        # 换图
+        self._upload()
+        state = self.client.get("/api/state").get_json()
+        stale = next(s for s in state["selections"]
+                     if s["selection_id"] == sid)
+        self.assertEqual(stale["state"], SEL_STALE)
+
+        # 旧选区再申请打包 -> 409，网页据此提示已失效
+        r = self.client.post(f"/api/selections/{sid}/bundle")
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("失效", r.get_json()["description"])
+
+    def test_failed_bundle_not_downloadable(self):
+        from app.packager import PackageError
+
+        def failing(entries, output_path):
+            raise PackageError("注入故障：压缩失败")
+
+        app = create_app(
+            data_dir=tempfile.mkdtemp(prefix="tile-fail-"),
+            heartbeat_timeout=5.0, worker_delay=0.01, packager=failing,
+        )
+        client = app.test_client()
+        try:
+            buf = io.BytesIO()
+            Image.new("RGB", (300, 300), (1, 2, 3)).save(buf, format="PNG")
+            buf.seek(0)
+            client.post("/api/jobs",
+                        data={"image": (buf, "x.png")},
+                        content_type="multipart/form-data")
+            wait_until(
+                lambda: client.get("/api/state")
+                .get_json()["job"]["counts"][DELIVERED] == 4,
+                timeout=10, label="故障环境瓦片交付",
+            )
+            r = client.post("/api/selections", json={
+                "row_start": 0, "row_end": 1, "col_start": 0, "col_end": 1})
+            sid = r.get_json()["selection_id"]
+            r = client.post(f"/api/selections/{sid}/bundle")
+            bid = r.get_json()["bundle_id"]
+            wait_until(
+                lambda: next(
+                    b for b in client.get("/api/state").get_json()["bundles"]
+                    if b["bundle_id"] == bid
+                )["state"] == BUNDLE_FAILED,
+                timeout=10, label="打包失败",
+            )
+            # 失败包绝不放行下载 -> 409
+            dl = client.get(f"/api/bundles/{bid}/download")
+            self.assertEqual(dl.status_code, 409)
+            self.assertIn("失败", dl.get_json()["description"])
+        finally:
+            app.coord.stop()
 
 
 if __name__ == "__main__":

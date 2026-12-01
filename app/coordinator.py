@@ -12,13 +12,15 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
+from .packager import PackageError
 from .tiler import TileSpec, build_grid
 
 # 瓦片状态
@@ -29,6 +31,28 @@ DELIVERED = "DELIVERED"    # 已交付 PNG
 # 执行器状态
 ONLINE = "ONLINE"
 OFFLINE = "OFFLINE"
+
+# 选区状态
+SEL_COLLECTING = "COLLECTING"  # 选区内尚有未交付瓦片，等待交齐
+SEL_READY = "READY"            # 全部瓦片已交付，可申请打包
+SEL_STALE = "STALE"            # 已随换图失效，不可再打包 / 下载
+
+# 打包状态
+BUNDLE_PACKING = "PACKING"    # 后台读片 + 压缩中
+BUNDLE_READY = "READY"        # 成品 ZIP 已就绪，可下载
+BUNDLE_FAILED = "FAILED"      # 读片或压缩失败，残包已删，不可下载
+
+# 单次选区最多带走的瓦片数
+MAX_SELECTION_TILES = 64
+# 历史选区 / 打包记录的保留上限（超出后淘汰最旧记录）
+MAX_SELECTION_RECORDS = 50
+
+
+def _default_packager(entries: List[dict], output_path: str) -> str:
+    """延迟导入默认打包函数，避免协调器模块强依赖打包实现细节。"""
+    from .packager import build_zip
+
+    return build_zip(entries, output_path)
 
 
 @dataclass
@@ -60,10 +84,66 @@ class Worker:
     stop_event: threading.Event = field(default_factory=threading.Event)
 
 
+@dataclass
+class SelectionEntry:
+    """选区中的一张瓦片：网格坐标、规格与成品路径（交付后填入）。"""
+
+    tile_id: str
+    row: int
+    col: int
+    width: int
+    height: int
+    filename: str
+    output_path: Optional[str] = None
+
+
+@dataclass
+class Selection:
+    selection_id: str
+    job_id: str
+    job_dir: str
+    row_start: int
+    row_end: int          # 含
+    col_start: int
+    col_end: int          # 含
+    entries: List[SelectionEntry]
+    state: str = SEL_COLLECTING
+    created_at: float = field(default_factory=time.time)
+
+    @property
+    def total(self) -> int:
+        return len(self.entries)
+
+    @property
+    def delivered_count(self) -> int:
+        return sum(1 for e in self.entries if e.output_path is not None)
+
+
+@dataclass
+class Bundle:
+    """一次选区打包请求及其后台产物状态。"""
+
+    bundle_id: str
+    selection_id: str
+    job_id: str
+    output_path: str          # 成品 ZIP 路径（READY 前文件不存在）
+    download_name: str        # 浏览器下载时建议的文件名
+    state: str = BUNDLE_PACKING
+    error: Optional[str] = None
+    created_at: float = field(default_factory=time.time)
+    finished_at: Optional[float] = None
+
+
 class Coordinator:
-    def __init__(self, heartbeat_timeout: float = 3.0):
+    def __init__(
+        self,
+        heartbeat_timeout: float = 3.0,
+        packager: Optional[Callable[[List[dict], str], str]] = None,
+    ):
         self._lock = threading.RLock()
         self._heartbeat_timeout = heartbeat_timeout
+        # 可注入的打包函数（签名同 app.packager.build_zip），便于故障演练
+        self._packager: Callable[[List[dict], str], str] = packager or _default_packager
 
         self.workers: Dict[str, Worker] = {}
         self.tiles: Dict[str, Tile] = {}
@@ -80,8 +160,21 @@ class Coordinator:
         self.created_at: Optional[float] = None
         self.finished_at: Optional[float] = None
 
+        # 选区与打包记录：换图只让选区失效，历史记录（含旧图成品）保留
+        self.selections: Dict[str, Selection] = {}
+        self.selection_order: Deque[str] = deque(maxlen=MAX_SELECTION_RECORDS)
+        self.bundles: Dict[str, Bundle] = {}
+        self.bundle_order: Deque[str] = deque(maxlen=MAX_SELECTION_RECORDS)
+
         self._reaper_thread: Optional[threading.Thread] = None
         self._reaper_stop = threading.Event()
+
+        # 单线程打包器：读片 / 压缩在锁外进行，期间切片照常交付、网页照常换图
+        self._pack_queue: Deque[str] = deque()
+        self._pack_wake = threading.Event()
+        self._pack_stop = threading.Event()
+        self._packager_thread: Optional[threading.Thread] = None
+        self.start_packager()
 
     # ------------------------------------------------------------------ 工具
     def _log(self, message: str, level: str = "INFO") -> None:
@@ -105,6 +198,8 @@ class Coordinator:
 
     def stop(self) -> None:
         self._reaper_stop.set()
+        self._pack_stop.set()
+        self._pack_wake.set()
         with self._lock:
             for w in self.workers.values():
                 w.stop_event.set()
@@ -124,11 +219,12 @@ class Coordinator:
         job_dir: str,
         width: int,
         height: int,
+        job_id: Optional[str] = None,
     ) -> str:
         """装入一张新底图：重建瓦片表并按连续瓦片行做初始分工。"""
         with self._lock:
             specs = build_grid(width, height)
-            job_id = uuid.uuid4().hex[:12]
+            job_id = job_id or uuid.uuid4().hex[:12]
 
             self.job_id = job_id
             self.job_active = True
@@ -141,6 +237,20 @@ class Coordinator:
             self.finished_at = None
             self.tiles.clear()
             self.tile_order.clear()
+
+            # 换图：所有未失效选区立即失效；已受理的打包记录与成品 ZIP 保留，
+            # 仍可下载（包内是旧图原选区），与新任务互不影响。
+            stale_count = 0
+            for sel in self.selections.values():
+                if sel.state != SEL_STALE:
+                    sel.state = SEL_STALE
+                    stale_count += 1
+            if stale_count:
+                self._log(
+                    f"换图：{stale_count} 个旧选区已失效，不可再打包；"
+                    f"已受理的打包成品仍可下载",
+                    level="WARN",
+                )
 
             for spec in specs:
                 tile = Tile(spec=spec)
@@ -342,6 +452,7 @@ class Coordinator:
                 f"验收：{w.name} 交付瓦片 {tile_id} "
                 f"({tile.spec.width}x{tile.spec.height} PNG)"
             )
+            self._apply_delivery_to_selections(tile_id, output_path)
             self._maybe_finish_locked()
             return True, "已验收"
 
@@ -468,6 +579,253 @@ class Coordinator:
             w.delay_seconds = max(0.0, min(2.0, float(delay_seconds)))
             w.wake_event.set()  # 唤醒正在睡眠的执行器，尽快套用新速度
 
+    # ------------------------------------------------------ 选区与打包
+    def start_packager(self) -> None:
+        """启动后台打包线程（幂等）。"""
+        if self._packager_thread and self._packager_thread.is_alive():
+            return
+        self._pack_stop.clear()
+        self._packager_thread = threading.Thread(
+            target=self._pack_loop, name="selection-packager", daemon=True
+        )
+        self._packager_thread.start()
+
+    def create_selection(
+        self, row_start: int, row_end: int, col_start: int, col_end: int
+    ) -> Selection:
+        """按起止行列（均含端点）登记一个选区，一次最多 64 片。
+
+        选区绑定当前任务：换图后该选区立即变为 STALE，不能再申请打包。
+        """
+        with self._lock:
+            if not self.tiles or not self.job_id or not self.job_dir:
+                raise ValueError("当前没有任务，请先上传底图")
+            try:
+                r0, r1 = int(row_start), int(row_end)
+                c0, c1 = int(col_start), int(col_end)
+            except (TypeError, ValueError):
+                raise ValueError("行列号必须是整数")
+            if min(r0, r1, c0, c1) < 0:
+                raise ValueError("行列号不能为负")
+            if r0 > r1 or c0 > c1:
+                raise ValueError("起止行列顺序不合法：起点不能大于终点")
+
+            total_rows = self.tiles[self.tile_order[-1]].spec.row + 1
+            total_cols = self.tiles[self.tile_order[-1]].spec.col + 1
+            if r1 >= total_rows or c1 >= total_cols:
+                raise ValueError(
+                    f"行列越界：当前网格仅 {total_rows} 行 x {total_cols} 列"
+                )
+
+            entries: List[SelectionEntry] = []
+            for r in range(r0, r1 + 1):
+                for c in range(c0, c1 + 1):
+                    tid = f"r{r:04d}_c{c:04d}"
+                    tile = self.tiles.get(tid)
+                    if tile is None:
+                        raise ValueError(f"瓦片 {tid} 不存在")
+                    entries.append(
+                        SelectionEntry(
+                            tile_id=tid,
+                            row=r,
+                            col=c,
+                            width=tile.spec.width,
+                            height=tile.spec.height,
+                            filename=tile.spec.filename,
+                            output_path=tile.output_path,
+                        )
+                    )
+            if len(entries) > MAX_SELECTION_TILES:
+                raise ValueError(
+                    f"选区含 {len(entries)} 片，一次最多带走 {MAX_SELECTION_TILES} 片"
+                )
+
+            selection_id = uuid.uuid4().hex[:12]
+            selection = Selection(
+                selection_id=selection_id,
+                job_id=self.job_id,
+                job_dir=self.job_dir,
+                row_start=r0,
+                row_end=r1,
+                col_start=c0,
+                col_end=c1,
+                entries=entries,
+                state=(
+                    SEL_READY
+                    if all(e.output_path is not None for e in entries)
+                    else SEL_COLLECTING
+                ),
+            )
+            self.selections[selection_id] = selection
+            self.selection_order.append(selection_id)
+            self._evict_old_records()
+            self._log(
+                f"登记选区 {selection_id}：行 {r0}-{r1} × 列 {c0}-{c1}，"
+                f"共 {selection.total} 片，已交付 {selection.delivered_count} 片"
+            )
+            if selection.state == SEL_READY:
+                self._log(f"选区 {selection_id} 已交齐，可申请打包下载")
+            return selection
+
+    def request_bundle(self, selection_id: str) -> Bundle:
+        """对一个已交齐且未失效的选区受理打包，后台线程异步压缩。"""
+        with self._lock:
+            sel = self.selections.get(selection_id)
+            if sel is None:
+                raise KeyError("未知选区")
+            if sel.state == SEL_STALE:
+                raise ValueError("选区已随换图失效，请在当前图片上重新选区")
+            if sel.state == SEL_COLLECTING:
+                missing = sel.total - sel.delivered_count
+                raise ValueError(f"选区尚未交齐，还差 {missing} 片")
+            if not sel.job_id or sel.job_id != self.job_id:
+                # 正常不会发生：换图时选区已被标记 STALE，这里兜底
+                raise ValueError("选区不属于当前任务")
+
+            bundle_id = uuid.uuid4().hex[:12]
+            bundle_dir = os.path.join(sel.job_dir, "bundles")
+            os.makedirs(bundle_dir, exist_ok=True)
+            output_path = os.path.join(bundle_dir, f"{bundle_id}.zip")
+            bundle = Bundle(
+                bundle_id=bundle_id,
+                selection_id=selection_id,
+                job_id=sel.job_id,
+                output_path=output_path,
+                download_name=(
+                    f"tiles_r{sel.row_start:04d}-{sel.row_end:04d}"
+                    f"_c{sel.col_start:04d}-{sel.col_end:04d}.zip"
+                ),
+            )
+            self.bundles[bundle_id] = bundle
+            self.bundle_order.append(bundle_id)
+            self._evict_old_records()
+            self._pack_queue.append(bundle_id)
+            self._pack_wake.set()
+            self._log(
+                f"受理打包 {bundle_id}：选区 {selection_id}（{sel.total} 片），"
+                f"后台读片压缩中"
+            )
+            return bundle
+
+    def get_bundle(self, bundle_id: str) -> Optional[Bundle]:
+        with self._lock:
+            return self.bundles.get(bundle_id)
+
+    def _evict_old_records(self) -> None:
+        """超出保留上限时淘汰最旧记录（调用方持锁）。
+
+        打包中的成品绝不淘汰：其 bundle_id 还在打包队列里，删除会导致任务悬空。
+        """
+        while len(self.selection_order) > MAX_SELECTION_RECORDS:
+            old_id = self.selection_order.popleft()
+            self.selections.pop(old_id, None)
+        while len(self.bundle_order) > MAX_SELECTION_RECORDS:
+            old_id = self.bundle_order.popleft()
+            old = self.bundles.get(old_id)
+            if old is not None and old.state == BUNDLE_PACKING:
+                # 打包中的记录放回队尾，继续保留
+                self.bundle_order.append(old_id)
+                break
+            self.bundles.pop(old_id, None)
+            if old and old.state == BUNDLE_READY:
+                try:
+                    os.remove(old.output_path)
+                except OSError:
+                    pass
+
+    def _apply_delivery_to_selections(
+        self, tile_id: str, output_path: str
+    ) -> None:
+        """瓦片交付后，回填所有含该瓦片且未失效选区的成品路径（调用方持锁）。"""
+        for sel in self.selections.values():
+            if sel.state == SEL_STALE:
+                continue
+            for entry in sel.entries:
+                if entry.tile_id == tile_id and entry.output_path is None:
+                    entry.output_path = output_path
+            if (
+                sel.state == SEL_COLLECTING
+                and all(e.output_path is not None for e in sel.entries)
+            ):
+                sel.state = SEL_READY
+                self._log(
+                    f"选区 {sel.selection_id} 已交齐（{sel.total} 片），可打包下载"
+                )
+
+    def _pack_loop(self) -> None:
+        """单线程后台打包：读片 / 压缩均在协调器锁外执行，不阻塞切片与换图。"""
+        while not self._pack_stop.wait(0.25):
+            if not self._pack_queue:
+                self._pack_wake.wait(timeout=1.0)
+                self._pack_wake.clear()
+                continue
+            with self._lock:
+                bundle_id = self._pack_queue.popleft()
+                bundle = self.bundles.get(bundle_id)
+                if bundle is None:
+                    continue
+                sel = self.selections.get(bundle.selection_id)
+                if sel is None:
+                    bundle.state = BUNDLE_FAILED
+                    bundle.error = "选区已不存在"
+                    bundle.finished_at = time.time()
+                    continue
+                # 快照一份条目信息，锁外 IO 期间不受换图 / 后续交付影响
+                entries_payload = [
+                    {
+                        "filename": e.filename,
+                        "path": e.output_path,
+                        "width": e.width,
+                        "height": e.height,
+                    }
+                    for e in sel.entries
+                ]
+                output_path = bundle.output_path
+
+            if any(e["path"] is None for e in entries_payload):
+                with self._lock:
+                    bundle.state = BUNDLE_FAILED
+                    bundle.error = "选区存在未交付瓦片，拒绝打包"
+                    bundle.finished_at = time.time()
+                continue
+
+            try:
+                self._packager(entries_payload, output_path)
+            except PackageError as exc:
+                fail_error = str(exc)
+            except Exception as exc:  # 打包器自身的非预期异常同样按失败处理
+                fail_error = f"打包异常：{exc}"
+            else:
+                fail_error = None
+
+            if fail_error is not None:
+                with self._lock:
+                    bundle.state = BUNDLE_FAILED
+                    bundle.error = fail_error
+                    bundle.finished_at = time.time()
+                    self._log(
+                        f"打包 {bundle_id} 失败：{fail_error}（残包已清理，不可下载）",
+                        level="WARN",
+                    )
+                continue
+
+            with self._lock:
+                # 防御：成品必须真实存在才允许置为 READY
+                if not os.path.isfile(output_path):
+                    bundle.state = BUNDLE_FAILED
+                    bundle.error = "压缩完成但成品文件缺失"
+                    bundle.finished_at = time.time()
+                    self._log(
+                        f"打包 {bundle_id} 失败：成品文件缺失，不可下载",
+                        level="WARN",
+                    )
+                    continue
+                bundle.state = BUNDLE_READY
+                bundle.finished_at = time.time()
+                self._log(
+                    f"打包 {bundle_id} 完成：{len(entries_payload)} 片 ZIP 就绪，可下载"
+                )
+
     # ------------------------------------------------------------- 快照
     def _maybe_finish_locked(self) -> None:
         if self.job_active and all(
@@ -527,6 +885,16 @@ class Coordinator:
                 )
 
             total = len(self.tiles)
+            selections_out = [
+                self._selection_snapshot(self.selections[sid])
+                for sid in self.selection_order
+                if sid in self.selections
+            ]
+            bundles_out = [
+                self._bundle_snapshot(self.bundles[bid])
+                for bid in self.bundle_order
+                if bid in self.bundles
+            ]
             return {
                 "job": {
                     "job_id": self.job_id,
@@ -551,6 +919,39 @@ class Coordinator:
                 },
                 "workers": workers_out,
                 "tiles": tiles_out,
+                "selections": selections_out,
+                "bundles": bundles_out,
                 "events": list(self.events),
                 "server_time": time.time(),
             }
+
+    def _selection_snapshot(self, sel: Selection) -> dict:
+        return {
+            "selection_id": sel.selection_id,
+            "job_id": sel.job_id,
+            "state": sel.state,
+            "row_start": sel.row_start,
+            "row_end": sel.row_end,
+            "col_start": sel.col_start,
+            "col_end": sel.col_end,
+            "total": sel.total,
+            "delivered_count": sel.delivered_count,
+            "remaining": sel.total - sel.delivered_count,
+            "tile_ids": [e.tile_id for e in sel.entries],
+            "created_at": sel.created_at,
+        }
+
+    def _bundle_snapshot(self, bundle: Bundle) -> dict:
+        return {
+            "bundle_id": bundle.bundle_id,
+            "selection_id": bundle.selection_id,
+            "job_id": bundle.job_id,
+            "state": bundle.state,
+            "error": bundle.error,
+            "download_name": bundle.download_name,
+            "download": f"/api/bundles/{bundle.bundle_id}/download"
+            if bundle.state == BUNDLE_READY
+            else None,
+            "created_at": bundle.created_at,
+            "finished_at": bundle.finished_at,
+        }
